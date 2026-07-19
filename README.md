@@ -438,11 +438,6 @@ ran the tests, inspected live output, and remains responsible for every design c
 AI output was never treated as evidence of correctness: deterministic tests and manual
 integration checks provide that evidence.
 
-The original conversation was primarily in Chinese. For reviewer accessibility, the
-prompts below are English translations, consolidated where several short follow-ups
-formed one request. They preserve the intent and acceptance criteria but are not claimed
-to be a verbatim transcript.
-
 ### Requirement and environment prompts
 
 1. > Inspect the assignment files in this directory and give me a concise explanation
