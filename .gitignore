@@ -1,0 +1,12 @@
+/target/
+/data/
+/tmp/
+/.agents/
+/.idea/
+/.vscode/
+/.cursor/
+*.iml
+*.log
+*.pdf
+.DS_Store
+Thumbs.db
