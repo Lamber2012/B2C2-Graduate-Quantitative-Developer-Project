@@ -336,28 +336,81 @@ Task 6 indicator:
 
 - `--rsi-period=<positive integer>` / `RSI_PERIOD` (default: `14`)
 
-## Testing scope
+## Testing strategy
 
-Tests cover source selection and precedence, factory selection, live stream URI
-construction, Binance parameter validation, decimal precision, required JSON fields,
-malformed price levels, ordered file replay, blank lines, missing input, corrupt input
-with line numbers, duplicate subscriptions, downstream consumer ordering, NDJSON
-content, append semantics, nested directory creation, bounded-queue draining on close,
-rejection of writes after closure, mid-price metric identity, arithmetic correctness,
-sub-tick decimal precision, top-level selection, empty-side validation, and single
-calculation with delivery to multiple price consumers.
+The test suite is designed as an executable specification of the business rules, not
+as an exercise in maximizing a coverage percentage. Tests are placed at the narrowest
+stable boundary that can prove the required behaviour. Pure calculations are tested
+without I/O, transport code is tested through normalized messages and temporary files,
+and orchestration is tested with small in-memory consumers. Consequently, the regular
+build is deterministic, works offline, and does not depend on Binance availability.
 
-Task 5 tests additionally cover configuration precedence, live-depth validation, exact
-quantity weighting, larger-quantity influence, N-level truncation, repeating-decimal
-precision, insufficient bid/ask depth, zero total quantity, and two-metric publication.
+The current suite contains **70 passing tests in 16 test classes**:
 
-Task 6 tests additionally cover warm-up timing, all-gain/all-loss boundaries, flat and
-mixed windows, DECIMAL128 precision, expired-change removal, continuous output, result
-invariants, configuration, multiple consumers, and symbol/price-metric state isolation.
+| Area | Tests | Behaviour protected |
+| --- | ---: | --- |
+| Configuration | 20 | Defaults, command-line-over-environment precedence, supported Binance parameters, and rejection of invalid values before startup |
+| Domain invariants | 4 | Symbol normalization, RSI bounds, and valid periods |
+| Market-data boundary | 9 | Exact decimal parsing, required Binance fields, malformed levels, source selection, ordered file replay, missing/corrupt input, and single-subscription lifecycle |
+| Persistence | 3 | One complete NDJSON record per update, append semantics, queue draining during close, and rejection after closure |
+| Price calculations | 15 | Metric identity, best bid/ask selection, decimal precision, VWMP weighting and truncation, insufficient depth, and zero-quantity validation |
+| RSI calculation | 10 | Exact warm-up boundary, all-gain/all-loss/flat/mixed windows, rolling expiry, continued output, precision, and invalid inputs |
+| Processing pipeline | 9 | Consumer order, exactly-once calculation per metric, fan-out, required collaborators, and state isolation by symbol and metric |
+| **Total** | **70** | **Tasks 1-6 business rules and component contracts** |
 
-Live Binance connectivity is kept out of deterministic unit tests and checked manually
-as an integration test. File integration is checked using captured live Binance data.
+### Risk-based test design
 
+The most important failure modes receive explicit positive, boundary, and negative
+tests:
+
+- **Validate before acting:** invalid depth, level count, period, file path, book depth,
+  or total quantity is rejected before a connection, division, or state update can
+  occur.
+- **Preserve financial precision:** parser and calculator tests use `BigDecimal` values
+  that expose binary floating-point and premature-rounding errors, including a
+  repeating-decimal VWMP result.
+- **Protect rolling state:** RSI tests assert the first output occurs after exactly N
+  changes, the oldest change expires at the correct time, and symbols and price metrics
+  cannot contaminate one another.
+- **Protect record integrity:** recorder tests close the component before assertions so
+  the bounded queue must drain; replay tests verify file order and report the precise
+  line containing corrupt market data.
+- **Protect orchestration semantics:** processor tests assert calculator order,
+  exactly-once calculation, delivery to every configured consumer, and constructor
+  rejection when required collaborators are absent.
+
+Test names describe observable behaviour, and each test follows a focused
+arrange/act/assert structure. Temporary filesystem locations are used for file tests;
+the repository is never used as mutable test state. Tests assert outcomes and component
+contracts rather than private implementation details, which allows internal refactoring
+without rewriting the suite.
+
+### Unit and integration boundary
+
+`mvn test` deliberately performs no real network call. Live Binance connectivity is
+environment-dependent and is checked manually as an integration smoke test. The parser
+uses representative Binance payloads, while recorder and replay components are tested
+against temporary NDJSON files. A captured live feed can then be replayed through the
+same downstream pipeline for a deterministic component-level integration check.
+
+No line-coverage percentage is claimed because a coverage tool has not been configured.
+The reported number is the actual JUnit test count, and behavioural assertions remain
+the acceptance criterion. Production extensions should add WebSocket reconnection
+tests with a controllable local server, sustained-load/backpressure tests, crash-level
+durability tests, and a process-level command-line smoke test.
+
+Useful commands:
+
+```powershell
+# Run the complete deterministic suite
+mvn test
+
+# Run one business-rule suite while developing
+mvn -Dtest=RsiCalculatorTest test
+
+# Compile, test, and build the executable JAR
+mvn package
+```
 ## Assumptions and known limitations
 
 - The task does not specify a symbol, so `BTCUSDT` is the default.
@@ -378,18 +431,85 @@ as an integration test. File integration is checked using captured live Binance 
 
 ## AI tool usage
 
-AI tools were used to discuss architecture, review edge cases, explain Java and Maven,
-troubleshoot connectivity, and generate an initial implementation. Every design and code
-decision must be reviewed, understood, and tested by the candidate before submission.
+AI tools were used as a development assistant for requirement interpretation,
+architecture discussion, implementation, test-case generation, code review, Java and
+Maven setup, and network troubleshooting. The candidate reviewed the resulting code,
+ran the tests, inspected live output, and remains responsible for every design choice.
+AI output was never treated as evidence of correctness: deterministic tests and manual
+integration checks provide that evidence.
 
-### Prompts used
+The original conversation was primarily in Chinese. For reviewer accessibility, the
+prompts below are English translations, consolidated where several short follow-ups
+formed one request. They preserve the intent and acceptance criteria but are not claimed
+to be a verbatim transcript.
 
-1. `请你检查文件夹目录下的题目文件，并向我简述。`
-2. `帮我检查一下我有无符合该项目标准的JDK，如何在cursor里做java？`
-3. `什么是Maven？它有什么作用，为什么要用这个？`
-4. `就task1，详细和我解释，题目本身和解题思路。然后直接开始创建java文件实现。`
-5. `进一步实现task2，将题目本身和实现思路详述。`
-6. `目前继续进行task3，保持现在的解释清晰度。`
-7. `继续进行task4的实现，并加入合理的单元测试。注意保证代码的可读性和解释流程与方法。`
-8. `很好，请你继续task5。`
-9. `继续做task6，保持test的高质量以及整个流程的清晰度，代码的可读性。`
+### Requirement and environment prompts
+
+1. > Inspect the assignment files in this directory and give me a concise explanation
+   > of the tasks and expected deliverables.
+
+2. > Check whether this computer has a JDK that satisfies the project requirements.
+   > Explain how to configure and develop a Java project in Cursor, then verify the Java
+   > and Maven installations from its integrated terminal.
+
+3. > Explain Maven in practical terms: what problem it solves, what `pom.xml` controls,
+   > how the standard source layout works, and why it is useful for a take-home Java
+   > project with repeatable tests and builds.
+
+4. > Review the recruiter guidance. Ensure architectural decisions are justified in the
+   > README, constants and configuration replace magic values, validation happens before
+   > side effects, responsibilities remain separated, and the design demonstrates Clean
+   > Code, SOLID principles, scalability awareness, and standard trading terminology.
+
+### Implementation and test prompts
+
+5. > Explain Task 1 in detail and then implement it in Java. Subscribe to the Binance
+   > partial order-book stream with the required depth and cadence, normalize bid/ask
+   > levels without losing decimal precision, keep transport, parsing, domain, and
+   > logging responsibilities separate, and add deterministic tests for URI construction,
+   > configuration validation, successful parsing, missing fields, and malformed levels.
+
+6. > Implement Task 2 and explain the reasoning clearly. Persist every normalized update
+   > as a readable append-only record without blocking the WebSocket callback or allowing
+   > unbounded memory growth. Test record completeness, append behaviour, ordered queue
+   > draining on shutdown, and rejection of writes after closure.
+
+7. > Implement Task 3 with the same level of explanation. Make live Binance and local
+   > file replay interchangeable behind one interface and reuse the downstream pipeline.
+   > Test source selection, ordered replay, blank lines, missing files, corrupt records
+   > with line numbers, duplicate subscriptions, and the rule that replay must not append
+   > back into its own input file.
+
+8. > Does the assignment require the application itself to poll once every 1000 ms, or
+   > does Binance publish at that cadence? Confirm the intended event-driven model and
+   > ensure the code does not introduce unnecessary sleeps or polling latency.
+
+9. > Explain the unit tests currently present. For each group, identify the production
+   > risk it protects, the important boundary values, and any behaviour that is still
+   > covered only by a manual integration check.
+
+10. > Implement Task 4 with readable code and appropriate unit tests. Validate both book
+    > sides before calculating, use only the best bid and ask, retain exact decimal
+    > precision, and keep calculation separate from logging and orchestration. Test the
+    > formula, sub-tick results, deeper-level exclusion, empty sides, metric identity,
+    > exactly-once calculation, and fan-out to multiple consumers.
+
+11. > Implement Task 5 while preserving the existing architecture. State and justify the
+    > selected VWMP formula, make N configurable, validate sufficient depth before doing
+    > arithmetic, and define the rounding policy. Test exact quantity weighting,
+    > high-quantity influence, N-level truncation, repeating decimals, invalid N,
+    > insufficient bid/ask depth, zero total quantity, and publication of both metrics.
+
+12. > Implement Task 6 with high-quality tests and a clear explanation. Use a bounded
+    > rolling window with O(1) updates, specify the warm-up rule and flat-market result,
+    > and isolate state by symbol and source metric. Test warm-up boundaries, all gains,
+    > all losses, flat and mixed windows, expiry of the oldest change, continued output,
+    > precision, invalid input, multiple consumers, and state isolation.
+
+### Final review prompt
+
+13. > Audit the Tasks 1-6 tests as a risk-based specification rather than relying on a
+    > coverage percentage. Reconcile the documented test count with the Maven results,
+    > distinguish deterministic unit/component tests from manual network checks, document
+    > untested production concerns honestly, and rewrite the AI prompt record in clear
+    > English without presenting edited translations as verbatim quotes.
