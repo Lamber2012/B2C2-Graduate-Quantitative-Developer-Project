@@ -48,6 +48,7 @@ public final class RsiProcessor implements Consumer<CalculatedPrice> {
                 calculatedPrice.lastUpdateId(),
                 calculatedPrice.metric(),
                 period,
+                calculatedPrice.value(),
                 value);
         consumers.forEach(consumer -> consumer.accept(result));
     }

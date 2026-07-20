@@ -1,6 +1,6 @@
 # B2C2 Graduate Quantitative Developer Take-Home Test
 
-This repository currently implements Tasks 1 through 6 of the trading framework:
+This repository currently implements Tasks 1 through 8 of the trading framework:
 
 - Task 1 subscribes to Binance partial order-book updates at depth 5 and 1000 ms,
   then logs every update.
@@ -10,6 +10,8 @@ This repository currently implements Tasks 1 through 6 of the trading framework:
 - Task 4 calculates and logs the mid price for every normalized order-book update.
 - Task 5 calculates a configurable N-level volume-weighted mid price (VWMP).
 - Task 6 calculates independent rolling RSI values for mid price and VWMP.
+- Task 7 converts configured RSI threshold signals into append-only order instructions.
+- Task 8 parses the order history and calculates total realized profit and loss (PnL).
 
 ## Task 1 interpretation
 
@@ -128,13 +130,96 @@ rather than Wilder's recursively smoothed averages. Running gain/loss totals and
 bounded deque make each update O(1). `MID_PRICE` and `VOLUME_WEIGHTED_MID_PRICE` maintain
 separate state per symbol; mixing them would create artificial changes.
 
+## Task 7 interpretation
+
+Task 7 consumes a fully warmed-up `RsiCalculation`; it does not recalculate RSI. The
+RSI result now carries the exact `sourcePrice` that was added to the rolling window and
+produced that result. This prevents an order from accidentally using a later price or a
+price from the other metric stream.
+
+For the configured symbol and price metric, the strategy is:
+
+```text
+if RSI < buyThreshold:   BUY  configured quantity at sourcePrice
+if RSI > sellThreshold:  SELL configured quantity at sourcePrice
+otherwise:               no order
+```
+
+The defaults are the task values `buyThreshold = 30`, `sellThreshold = 70`, and
+`quantity = 1`. Comparisons use `BigDecimal.compareTo`, so the inequalities are strict:
+RSI exactly equal to 30 or 70 produces no order. All conditions are checked before the
+immutable `TradingOrder` is constructed or sent to downstream consumers.
+
+Task 6 produces separate RSI streams for `MID_PRICE` and
+`VOLUME_WEIGHTED_MID_PRICE`. Acting on both by default would create two independent
+orders for one order-book update, so Task 7 selects one configurable source metric;
+`MID_PRICE` is the documented default. Signals for any other metric or symbol are
+ignored.
+
+Each qualifying RSI calculation independently produces one instruction. The task does
+not specify threshold-crossing, cooldown, position, or risk-management rules, so none
+are added implicitly. The application does not place a Binance order. It logs and
+appends the canonical UTF-8 instruction to a text file:
+
+```text
+buy qty=1 BTC for price=1000 USDT
+sell qty=1 BTC for price=1200 USDT
+```
+
+Quantity, thresholds, source metric, asset codes, output path, and writer queue capacity
+are validated configuration rather than hard-coded strategy state. The order writer
+shares the same bounded, single-writer design as market-data recording, preserving
+instruction order without performing disk I/O on the market-data callback.
+
+## Task 8 interpretation
+
+Task 8 is an independent utility that streams the canonical Task 7 text file one line at
+a time. Blank lines are ignored; malformed instructions fail with their exact line
+number. The full history is never loaded into memory.
+
+The task specifies the simple long example:
+
+```text
+buy  qty=1 at 1000
+sell qty=1 at 1200
+realized PnL = (1200 - 1000) * 1 = 200
+```
+
+For multiple and partial quantities, the assignment does not define a cost-basis method.
+This implementation uses first-in, first-out (FIFO) open lots. For each matched quantity
+`q`, the exact formulas are:
+
+```text
+close a long:  realized PnL = (sellPrice - buyPrice) * q
+close a short: realized PnL = (shortSalePrice - buybackPrice) * q
+
+total realized PnL = sum(realized PnL for every matched quantity)
+```
+
+An opposite-side order first closes the oldest open lots. If its quantity is larger than
+the open position, the remainder opens a lot in the new direction. Unmatched long or
+short lots remain open and contribute zero realized PnL; unrealized PnL is outside Task
+8.
+
+All quantity, price, multiplication, and addition operations use `BigDecimal` without a
+rounding context, so finite decimal inputs are preserved exactly. Following the task
+example, instruction prices are treated as fill prices. Fees, slippage, funding, and
+mark-to-market valuation are not specified and are therefore excluded.
+
+A single numeric result cannot meaningfully add different quote currencies. The
+calculator therefore validates the asset pair before changing position state and rejects
+a mixed-pair history. The CLI writes only the normalized number to standard output;
+diagnostics go to standard error with a non-zero exit code.
+
+Task 8 is deliberately separate from `TradingApplication`. It reads the completed Task 7
+history and does not modify or add branches to the live market-data, pricing, RSI, or
+order-generation pipeline.
+
 ## Architecture
 
 ```text
 TradingApplication (composition only)
-  -> SourceSelectionConfig
-  -> PricingConfig
-  -> IndicatorConfig
+  -> SourceSelectionConfig / PricingConfig / IndicatorConfig / StrategyConfig
   -> MarketDataSourceFactory
        -> BINANCE: BinanceWebSocketMarketDataSource
        |               -> BinanceOrderBookParser
@@ -143,7 +228,7 @@ TradingApplication (composition only)
                        -> RecordedOrderBookUpdate parser
   -> OrderBookUpdate / PriceLevel
   -> CompositeOrderBookUpdateConsumer
-       -> OrderBookUpdateLogger        (both sources)
+       -> OrderBookUpdateLogger         (both sources)
        -> OrderBookPriceProcessor       (both sources)
             -> MidPriceCalculator
             -> VolumeWeightedMidPriceCalculator
@@ -151,9 +236,24 @@ TradingApplication (composition only)
             -> RsiProcessor             (keyed by symbol and price metric)
                  -> RsiCalculator
                  -> RsiLogger
-       -> OrderBookFileRecorder        (live source only)
-            -> bounded queue
-            -> single file-writer thread
+                 -> TradingStrategyProcessor
+                      -> RsiThresholdStrategy
+                      -> TradingOrderLogger
+                      -> OrderFileRecorder        (both sources)
+                           -> AsyncTextFileWriter
+       -> OrderBookFileRecorder         (live source only)
+            -> AsyncTextFileWriter
+                 -> bounded queue
+                 -> single file-writer thread
+
+RealizedPnlApplication                 (independent Task 8 utility)
+  -> PnlConfig
+  -> OrderHistoryReader                (streaming, line-numbered failures)
+       -> OrderInstructionParser
+       -> OrderInstruction
+       -> RealizedPnlCalculator
+            -> FIFO open lots
+            -> exact total realized PnL
 ```
 
 ### Decisions and rationale
@@ -171,12 +271,20 @@ TradingApplication (composition only)
   access, networking, or shared-state mutation, making the business formula deterministic
   and independently testable.
 - `OrderBookPriceProcessor` calculates each configured price metric once and distributes
-  a contextual `CalculatedPrice`. Task 5 adds another calculator, and Task 6 subscribes
-  to both calculated-price streams without changing the market-data sources.
+  a contextual `CalculatedPrice`. Task 5 adds another calculator, Task 6 subscribes
+  to both calculated-price streams, and Task 7 consumes the resulting RSI without
+  changing either market-data source.
 - `RsiProcessor` keys state by `(symbol, PriceMetric)`, preventing MID_PRICE and VWMP (or
   different symbols) from contaminating each other's rolling changes.
 - `RsiCalculator` stores only the configured number of changes and updates running gain
   and loss totals, giving O(1) work per price and O(period) memory.
+- `RsiCalculation` carries the same source price that produced the RSI. The strategy
+  never looks up a mutable latest price, eliminating cross-stream and timing races.
+- `RsiThresholdStrategy` is a pure decision component. It filters by configured
+  symbol/metric, checks strict thresholds with decimal comparison, and only then creates
+  an immutable `TradingOrder`.
+- `TradingStrategyProcessor` evaluates the strategy once and fans any order out to
+  logging and persistence, keeping decision logic independent of side effects.
 - VWMP level count is configuration rather than a magic number. The calculator performs
   one bounded pass over N bid/ask pairs, giving O(N) time and O(1) extra space.
 - Empty bid/ask validation happens before applying the formula; undefined prices never
@@ -185,14 +293,21 @@ TradingApplication (composition only)
   between components and threads.
 - File replay has a dedicated worker thread and streams one line at a time, so memory
   usage does not grow with recording size.
-- `OrderBookFileRecorder` has one writer thread, preserving update order and keeping
-  disk I/O off the WebSocket callback.
-- Its queue is bounded to prevent unbounded heap growth. If disk cannot keep up,
-  backpressure is applied instead of silently dropping required updates.
-- Each completed JSON line is flushed. This improves observability and limits loss on
-  abnormal termination; it does not claim filesystem-level `fsync` durability.
-- Storage and replay failures are terminal. Continuing with missing or corrupt data
-  would violate Tasks 2 and 3.
+- `OrderBookFileRecorder` and `OrderFileRecorder` delegate to one reusable
+  `AsyncTextFileWriter` policy: a bounded queue, one ordered writer thread, and no
+  disk I/O on the WebSocket callback.
+- If disk cannot keep up, bounded backpressure is applied instead of silently dropping
+  required market updates or generated orders.
+- Each completed line is flushed. This improves observability and limits loss on abnormal
+  termination; it does not claim filesystem-level `fsync` durability.
+- Storage and replay failures are terminal. Continuing with missing market data, corrupt
+  input, or unwritten orders would violate the task contracts.
+- Task 8 remains a separate utility, so PnL parsing failures cannot affect the live
+  Task 1-7 pipeline.
+- `OrderHistoryReader` streams records and adds the exact line number to parser or
+  calculator errors. Memory usage grows with open FIFO lots, not total file size.
+- `RealizedPnlCalculator` validates the asset pair before mutating lots and uses exact
+  decimal subtraction, multiplication, and addition with no hidden rounding.
 - Command-line values override environment variables, which override validated defaults.
 
 ## Requirements
@@ -294,8 +409,8 @@ RSI consumes both calculated-price streams. After each stream has accumulated it
 14 changes, every subsequent price emits an independent result such as:
 
 ```text
-RSI sourceMetric=MID_PRICE period=14 symbol=BTCUSDT lastUpdateId=123 value=61.25
-RSI sourceMetric=VOLUME_WEIGHTED_MID_PRICE period=14 symbol=BTCUSDT lastUpdateId=123 value=58.75
+RSI sourceMetric=MID_PRICE period=14 symbol=BTCUSDT lastUpdateId=123 sourcePrice=64562.605 value=61.25
+RSI sourceMetric=VOLUME_WEIGHTED_MID_PRICE period=14 symbol=BTCUSDT lastUpdateId=123 sourcePrice=64562.601 value=58.75
 ```
 
 With the default period, the first 14 prices warm the window and the 15th price produces
@@ -307,6 +422,65 @@ java -jar target/trading-framework-1.0.0-SNAPSHOT.jar `
   --input-file=data/task2-verification.ndjson `
   --rsi-period=14
 ```
+
+## Run Task 7: RSI threshold strategy
+
+Task 7 runs automatically after Task 6 for both live data and file replay. By default it
+uses only the `MID_PRICE` RSI stream and appends instructions to
+`data/orders.txt`. A deterministic replay command with every strategy default shown is:
+
+```powershell
+java -jar target/trading-framework-1.0.0-SNAPSHOT.jar `
+  --source=file `
+  --input-file=data/task2-verification.ndjson `
+  --rsi-period=14 `
+  --strategy-source-metric=mid-price `
+  --buy-rsi-threshold=30 `
+  --sell-rsi-threshold=70 `
+  --order-quantity=1 `
+  --base-asset=BTC `
+  --quote-asset=USDT `
+  --orders-output-file=data/orders.txt
+```
+
+After warm-up, an RSI below 30 produces:
+
+```text
+buy qty=1 BTC for price=<current source price> USDT
+```
+
+An RSI above 70 produces the corresponding `sell` instruction. RSI exactly 30 or
+70 produces nothing. The output file is append-only and is closed only after its bounded
+queue has drained. The configured market-data symbol must equal
+`baseAsset + quoteAsset`; for example, `BTC + USDT = BTCUSDT`.
+
+## Run Task 8: total realized PnL
+
+Build the project, then run the independent utility against the Task 7 output:
+
+```powershell
+java -cp target/trading-framework-1.0.0-SNAPSHOT.jar `
+  com.b2c2.challenge.RealizedPnlApplication `
+  --orders-input-file=data/orders.txt
+```
+
+For the assignment example:
+
+```text
+buy qty=1 BTC for price=1000 USDT
+sell qty=1 BTC for price=1200 USDT
+```
+
+standard output contains exactly:
+
+```text
+200
+```
+
+The default input is `data/orders.txt`, so the option may be omitted. An empty history or
+a history containing only unmatched open lots prints `0`. Invalid syntax, a mixed asset
+pair, or an unreadable file produces no numeric standard output, writes a diagnostic to
+standard error, and exits non-zero.
 
 ## Configuration
 
@@ -336,6 +510,25 @@ Task 6 indicator:
 
 - `--rsi-period=<positive integer>` / `RSI_PERIOD` (default: `14`)
 
+Task 7 strategy and order recording:
+
+- `--strategy-source-metric=mid-price|volume-weighted-mid-price` /
+  `STRATEGY_SOURCE_METRIC` (default: `mid-price`)
+- `--buy-rsi-threshold=<decimal>` / `BUY_RSI_THRESHOLD` (default: `30`)
+- `--sell-rsi-threshold=<decimal>` / `SELL_RSI_THRESHOLD` (default: `70`)
+- `--order-quantity=<positive decimal>` / `ORDER_QUANTITY` (default: `1`)
+- `--base-asset=<asset>` / `BASE_ASSET` (default: `BTC`)
+- `--quote-asset=<asset>` / `QUOTE_ASSET` (default: `USDT`)
+- `--orders-output-file=<path>` / `ORDERS_OUTPUT_FILE`
+  (default: `data/orders.txt`)
+- `--order-writer-queue-capacity=<positive integer>` /
+  `ORDER_WRITER_QUEUE_CAPACITY` (default: `1024`)
+
+Task 8 PnL utility:
+
+- `--orders-input-file=<path>` / `ORDERS_INPUT_FILE`
+  (default: `data/orders.txt`)
+
 ## Testing strategy
 
 The test suite is designed as an executable specification of the business rules, not
@@ -345,18 +538,20 @@ without I/O, transport code is tested through normalized messages and temporary 
 and orchestration is tested with small in-memory consumers. Consequently, the regular
 build is deterministic, works offline, and does not depend on Binance availability.
 
-The current suite contains **70 passing tests in 16 test classes**:
+The current suite contains **136 passing tests in 28 test classes**:
 
 | Area | Tests | Behaviour protected |
 | --- | ---: | --- |
-| Configuration | 20 | Defaults, command-line-over-environment precedence, supported Binance parameters, and rejection of invalid values before startup |
-| Domain invariants | 4 | Symbol normalization, RSI bounds, and valid periods |
+| Configuration | 32 | Defaults, CLI-over-environment precedence, supported Binance/strategy/PnL parameters, and rejection of invalid values before startup |
+| Domain invariants | 15 | Symbol/asset normalization, positive quantities/prices, RSI bounds, decimal preservation, and canonical instruction formatting |
 | Market-data boundary | 9 | Exact decimal parsing, required Binance fields, malformed levels, source selection, ordered file replay, missing/corrupt input, and single-subscription lifecycle |
-| Persistence | 3 | One complete NDJSON record per update, append semantics, queue draining during close, and rejection after closure |
+| Persistence | 6 | Complete NDJSON and order lines, append semantics, nested output creation, ordered queue draining during close, and rejection after closure |
 | Price calculations | 15 | Metric identity, best bid/ask selection, decimal precision, VWMP weighting and truncation, insufficient depth, and zero-quantity validation |
 | RSI calculation | 10 | Exact warm-up boundary, all-gain/all-loss/flat/mixed windows, rolling expiry, continued output, precision, and invalid inputs |
-| Processing pipeline | 9 | Consumer order, exactly-once calculation per metric, fan-out, required collaborators, and state isolation by symbol and metric |
-| **Total** | **70** | **Tasks 1-6 business rules and component contracts** |
+| Task 7 strategy | 9 | Strict buy/sell boundaries, neutral band, exact source price, configurable quantity/thresholds, stream filtering, and independent qualifying signals |
+| Task 8 utility | 26 | Task 7 format compatibility, line-numbered parsing, FIFO partial lots, long/short realized PnL, position flips, open lots, mixed-pair rejection, precision, and CLI output |
+| Processing pipeline | 14 | Consumer order, exactly-once evaluation, fan-out, required collaborators, state isolation, and end-to-end RSI-to-order context propagation |
+| **Total** | **136** | **Tasks 1-8 business rules and component contracts** |
 
 ### Risk-based test design
 
@@ -366,18 +561,30 @@ tests:
 - **Validate before acting:** invalid depth, level count, period, file path, book depth,
   or total quantity is rejected before a connection, division, or state update can
   occur.
-- **Preserve financial precision:** parser and calculator tests use `BigDecimal` values
-  that expose binary floating-point and premature-rounding errors, including a
-  repeating-decimal VWMP result.
+- **Preserve financial precision:** parser, price, indicator, and PnL tests use
+  `BigDecimal` values that expose binary floating-point and premature-rounding errors,
+  including repeating-decimal VWMP and sub-unit realized-PnL results.
 - **Protect rolling state:** RSI tests assert the first output occurs after exactly N
   changes, the oldest change expires at the correct time, and symbols and price metrics
   cannot contaminate one another.
 - **Protect record integrity:** recorder tests close the component before assertions so
-  the bounded queue must drain; replay tests verify file order and report the precise
-  line containing corrupt market data.
-- **Protect orchestration semantics:** processor tests assert calculator order,
-  exactly-once calculation, delivery to every configured consumer, and constructor
-  rejection when required collaborators are absent.
+  the bounded queue must drain; market replay and order-history tests verify file order
+  and report the precise line containing corrupt input.
+- **Protect trading decisions:** strategy tests cover values immediately below/at/above
+  both thresholds, neutral values, symbol/metric filtering, decimal quantity and price
+  preservation, and the decision to evaluate every qualifying RSI independently.
+- **Protect source-price integrity:** a cross-component test rolls prices from RSI 0 to
+  RSI 100 and proves that the generated buy/sell orders retain the exact prices and
+  update IDs that produced those RSI results.
+- **Protect PnL correctness:** calculator tests cover the assignment example, profitable
+  and losing long/short closes, quantity multiplication, FIFO partial lots, position
+  reversal, open-lot exclusion, mixed-pair rejection before mutation, and exact decimals.
+- **Protect CLI output:** utility tests prove successful standard output is one normalized
+  number, while malformed or missing input writes only to standard error and exits
+  non-zero.
+- **Protect orchestration semantics:** processor tests assert calculator/consumer order,
+  exactly-once calculation and strategy evaluation, delivery to every configured
+  consumer, and constructor rejection when required collaborators are absent.
 
 Test names describe observable behaviour, and each test follows a focused
 arrange/act/assert structure. Temporary filesystem locations are used for file tests;
@@ -388,10 +595,12 @@ without rewriting the suite.
 ### Unit and integration boundary
 
 `mvn test` deliberately performs no real network call. Live Binance connectivity is
-environment-dependent and is checked manually as an integration smoke test. The parser
-uses representative Binance payloads, while recorder and replay components are tested
-against temporary NDJSON files. A captured live feed can then be replayed through the
-same downstream pipeline for a deterministic component-level integration check.
+environment-dependent and is checked manually as an integration smoke test. The Binance
+parser uses representative payloads, while recorders, order-history parsing, FIFO PnL,
+and CLI output are tested against temporary files and in-memory streams. A captured live
+feed can then be replayed through the same downstream pipeline for a deterministic
+component-level integration check, including the rolling RSI-to-order transition without
+any real Binance order request.
 
 No line-coverage percentage is claimed because a coverage tool has not been configured.
 The reported number is the actual JUnit test count, and behavioural assertions remain
@@ -411,6 +620,7 @@ mvn -Dtest=RsiCalculatorTest test
 # Compile, test, and build the executable JAR
 mvn package
 ```
+
 ## Assumptions and known limitations
 
 - The task does not specify a symbol, so `BTCUSDT` is the default.
@@ -420,12 +630,29 @@ mvn package
 - A window with zero total gain and zero total loss is defined as neutral RSI 50.
 - VWMP weights each selected level price by its own displayed quantity; it does not use
   opposite-side quantity weighting associated with microprice variants.
-- Reconnection is not explicitly required by Tasks 1 through 6. A production feed would
+- Task 7 defaults to the `MID_PRICE` RSI stream. Selecting both streams is intentionally
+  unsupported because it would make one book update eligible for two separate orders.
+- Every fully warmed RSI result strictly below/above the configured threshold creates an
+  instruction. Threshold-crossing, cooldown, position limits, and order matching are not
+  specified by Task 7 and are therefore not invented.
+- The order price is the exact current source price already included in the RSI window,
+  not a later market price. The program generates instructions only and never sends a
+  Binance order request.
+- Order output is append-only so Task 8 can parse the complete strategy history.
+- FIFO is the documented Task 8 cost-basis assumption because the assignment does not
+  specify how to match multiple or partial quantities.
+- Task 7 instruction prices are treated as fill prices, following the assignment example.
+  Fees, slippage, funding, and unrealized mark-to-market PnL are excluded.
+- Both long closes and short buybacks are supported. Unmatched open lots contribute zero
+  realized PnL, and a mixed asset-pair history is rejected rather than summing unlike
+  base assets or quote currencies.
+- An empty valid order history prints `0`.
+- Reconnection is not explicitly required by Tasks 1 through 7. A production feed would
   use bounded exponential-backoff reconnection and account for Binance connection
   limits.
-- Per-record flushing favors correctness and observability at the required one-update-
-  per-second rate. Higher-rate production feeds would make batching and durability
-  policy configurable.
+- Per-record flushing for market data and orders favors correctness and observability at
+  the required one-update-per-second rate. Higher-rate production feeds would make
+  batching and durability policy configurable.
 - `java.util.logging` is adequate for console output here. Production deployment would
   use a structured asynchronous logging backend.
 
@@ -501,9 +728,31 @@ integration checks provide that evidence.
     > all losses, flat and mixed windows, expiry of the oldest change, continued output,
     > precision, invalid input, multiple consumers, and state isolation.
 
+13. > Implement Task 7 and confirm the exact algorithm in both code and README. Generate
+    > a configurable constant-quantity buy instruction only when RSI is strictly below
+    > 30 and a sell instruction only when it is strictly above 70; equality must not
+    > trigger. Bind each order to the same source price that produced the RSI, select one
+    > configured RSI metric to avoid duplicate orders, perform no Binance order request,
+    > and append canonical text instructions through a bounded asynchronous writer. Add
+    > tests for threshold boundaries, precision, metric/symbol filtering, configuration,
+    > persistence lifecycle, and the complete rolling-RSI-to-order flow.
+
+14. > Continue with Task 8 while maintaining the same standard of unit-test quality and
+    > code clarity, and ensure the implementation does not adversely affect Tasks 1-7.
+    > Parse the exact Task 7 text contract as a streaming file and calculate total realized
+    > PnL with exact decimal arithmetic. State and justify a FIFO rule for multiple and
+    > partial quantities, support profitable and losing long closes and short buybacks,
+    > close an existing position before opening a reversed position, exclude unmatched
+    > open lots, and reject mixed asset pairs before mutating calculator state. Keep Task 8
+    > behind an independent CLI that prints one normalized number only on success. Add
+    > deterministic tests for Task 7 format compatibility, configuration precedence,
+    > precise parser line numbers, empty and missing files, quantity multiplication, FIFO
+    > partial matching, position reversal, arbitrary decimal precision, invalid histories,
+    > standard-output isolation, and full Tasks 1-8 regression safety.
+
 ### Final review prompt
 
-13. > Audit the Tasks 1-6 tests as a risk-based specification rather than relying on a
+15. > Audit the Tasks 1-8 tests as a risk-based specification rather than relying on a
     > coverage percentage. Reconcile the documented test count with the Maven results,
     > distinguish deterministic unit/component tests from manual network checks, document
     > untested production concerns honestly, and rewrite the AI prompt record in clear

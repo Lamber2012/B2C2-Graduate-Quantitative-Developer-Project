@@ -32,6 +32,7 @@ class RsiProcessorTest {
         assertEquals(BigDecimal.ZERO, results.getLast().value());
         assertEquals(3L, results.getLast().lastUpdateId());
         assertEquals(2, results.getLast().period());
+        assertEquals(decimal("180"), results.getLast().sourcePrice());
     }
 
     @Test

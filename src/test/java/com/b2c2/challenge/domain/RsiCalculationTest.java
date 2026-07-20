@@ -35,8 +35,25 @@ class RsiCalculationTest {
                 () -> calculation("BTCUSDT", "50", 0));
     }
 
+    @Test
+    void rejectsNonPositiveSourcePrice() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new RsiCalculation(
+                        "BTCUSDT",
+                        42L,
+                        PriceMetric.MID_PRICE,
+                        14,
+                        BigDecimal.ZERO,
+                        new BigDecimal("50")));
+    }
+
     private static RsiCalculation calculation(String symbol, String value, int period) {
         return new RsiCalculation(
-                symbol, 42L, PriceMetric.MID_PRICE, period, new BigDecimal(value));
+                symbol,
+                42L,
+                PriceMetric.MID_PRICE,
+                period,
+                new BigDecimal("100"),
+                new BigDecimal(value));
     }
 }

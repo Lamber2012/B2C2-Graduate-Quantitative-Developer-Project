@@ -18,6 +18,7 @@ public final class RsiLogger implements Consumer<RsiCalculation> {
                 + " period=" + rsi.period()
                 + " symbol=" + rsi.symbol()
                 + " lastUpdateId=" + rsi.lastUpdateId()
+                + " sourcePrice=" + rsi.sourcePrice().toPlainString()
                 + " value=" + rsi.value().toPlainString());
     }
 }
