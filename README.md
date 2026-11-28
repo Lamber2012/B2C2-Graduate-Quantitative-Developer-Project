@@ -1,4 +1,4 @@
-# B2C2 Graduate Quantitative Developer Take-Home Test
+# B2C2 Graduate Quantitative Developer Project
 
 This repository currently implements Tasks 1 through 8 of the trading framework:
 
